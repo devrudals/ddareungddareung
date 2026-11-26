@@ -199,3 +199,10 @@ test("parseHotspots: 03(데이터 없음)은 실패가 아니라 0곳", () => {
   assert.ok(r.ok);
   if (r.ok) assert.equal(r.hotspots.length, 0);
 });
+
+test("buildUserText: 거리·시간을 단위가 붙은 표기로 넘긴다", () => {
+  const t = buildUserText({ origin: "A", destination: "B", rangeM: 100, routes: [{ label: "최단", distanceM: 14744, durationMin: 51, hotspotsNear: 3 }], hotspotYear: "2025", weather: null });
+  assert.match(t, /"거리":"14.7km"/);
+  assert.match(t, /"예상소요":"51분"/);
+  assert.match(t, /"경로주변범위":"100m"/);
+});
