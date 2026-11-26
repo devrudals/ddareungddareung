@@ -130,52 +130,98 @@ export interface GenerateOptions {
 const MODEL_RE = /^[A-Za-z0-9._-]{1,80}$/;
 const OPENROUTER_MODEL_RE = /^[~A-Za-z0-9._:/-]{1,100}$/;
 
-export async function generateSummary(o: GenerateOptions): Promise<string> {
-  if (!(o.provider === "openrouter" ? OPENROUTER_MODEL_RE : MODEL_RE).test(o.model)) throw new Error("AI_MODEL 형식이 올바르지 않습니다.");
+/** AI 호출 실패 종류. 메시지에는 키·주소를 넣지 않는다 */
+export type AiErrorKind = "http" | "empty" | "upstream" | "timeout" | "network";
+export class AiError extends Error {
+  kind: AiErrorKind;
+  status?: number;
+  constructor(kind: AiErrorKind, message: string, status?: number) {
+    super(message);
+    this.kind = kind;
+    this.status = status;
+  }
+}
+
+async function attempt(o: GenerateOptions, user: string): Promise<string> {
   const f = o.fetchImpl ?? fetch;
-  const user = buildUserText(o.input);
   const signal = AbortSignal.timeout(o.timeoutMs ?? 20000);
 
   let res: Response;
-  if (o.provider === "gemini") {
-    res = await f(`https://generativelanguage.googleapis.com/v1beta/models/${o.model}:generateContent`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": o.apiKey },
-      // 일부 모델은 '생각(thinking)'에 토큰을 쓰므로 출력 한도를 넉넉히 둔다
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
-        contents: [{ role: "user", parts: [{ text: user }] }],
-        generationConfig: { maxOutputTokens: 1024, temperature: 0.3 },
-      }),
-      signal,
-    });
-  } else if (o.provider === "openrouter") {
-    res = await f("https://openrouter.ai/api/v1/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${o.apiKey}` },
-      body: JSON.stringify({
-        model: o.model,
-        messages: [
-          { role: "system", content: SYSTEM_PROMPT },
-          { role: "user", content: user },
-        ],
-        max_completion_tokens: 1000,
-        temperature: 0.3,
-      }),
-      signal,
-    });
-  } else {
-    res = await f("https://api.openai.com/v1/responses", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${o.apiKey}` },
-      body: JSON.stringify({ model: o.model, instructions: SYSTEM_PROMPT, input: user, max_output_tokens: 2000 }),
-      signal,
-    });
+  try {
+    if (o.provider === "gemini") {
+      res = await f(`https://generativelanguage.googleapis.com/v1beta/models/${o.model}:generateContent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": o.apiKey },
+        // 일부 모델은 '생각(thinking)'에 토큰을 쓰므로 출력 한도를 넉넉히 둔다
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
+          contents: [{ role: "user", parts: [{ text: user }] }],
+          generationConfig: { maxOutputTokens: 1024, temperature: 0.3 },
+        }),
+        signal,
+      });
+    } else if (o.provider === "openrouter") {
+      res = await f("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${o.apiKey}` },
+        body: JSON.stringify({
+          model: o.model,
+          messages: [
+            { role: "system", content: SYSTEM_PROMPT },
+            { role: "user", content: user },
+          ],
+          // 무료 라우터가 '생각'하는 모델을 고르면 토큰을 거기에 쓰므로 넉넉히 둔다
+          max_completion_tokens: 2000,
+          temperature: 0.3,
+        }),
+        signal,
+      });
+    } else {
+      res = await f("https://api.openai.com/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${o.apiKey}` },
+        body: JSON.stringify({ model: o.model, instructions: SYSTEM_PROMPT, input: user, max_output_tokens: 2000 }),
+        signal,
+      });
+    }
+  } catch (e) {
+    if ((e as { name?: string })?.name === "TimeoutError") throw new AiError("timeout", "AI 응답 시간이 초과됐습니다.");
+    throw new AiError("network", "AI 서버에 연결하지 못했습니다.");
   }
 
-  if (!res.ok) throw new Error(`${o.provider} API 오류 (HTTP ${res.status})`);
-  const json: unknown = await res.json();
+  if (!res.ok) throw new AiError("http", `${o.provider} API 오류 (HTTP ${res.status})`, res.status);
+  let json: unknown;
+  try {
+    json = await res.json();
+  } catch {
+    throw new AiError("upstream", "AI 응답 형식이 올바르지 않습니다.");
+  }
+  // OpenRouter는 상태 200이면서 본문에 error를 담아 보내기도 한다 (연결된 모델 쪽 오류)
+  const upstream = (json as { error?: { message?: unknown; code?: unknown } })?.error;
+  if (upstream) {
+    const msg = typeof upstream.message === "string" ? upstream.message.replace(/[\r\n]+/g, " ").slice(0, 120) : "알 수 없는 오류";
+    throw new AiError("upstream", `AI 모델 쪽 오류: ${msg}`);
+  }
   const text = o.provider === "gemini" ? extractGeminiText(json) : o.provider === "openrouter" ? extractOpenRouterText(json) : extractOpenAIText(json);
-  if (!text) throw new Error(`${o.provider} 응답에서 텍스트를 찾지 못했습니다.`);
+  if (!text) throw new AiError("empty", "AI가 빈 응답을 보냈습니다.");
   return text;
+}
+
+export async function generateSummary(o: GenerateOptions): Promise<string> {
+  if (!(o.provider === "openrouter" ? OPENROUTER_MODEL_RE : MODEL_RE).test(o.model)) throw new Error("AI_MODEL 형식이 올바르지 않습니다.");
+  const user = buildUserText(o.input);
+  // openrouter/free는 매번 다른 무료 모델이 답해서 가끔 빈 응답·오류가 온다 → 한 번만 다시 시도
+  // (429 한도 초과·인증 오류는 다시 해도 같으므로 재시도하지 않는다)
+  const tries = o.provider === "openrouter" ? 2 : 1;
+  let last: unknown;
+  for (let i = 0; i < tries; i++) {
+    try {
+      return await attempt(o, user);
+    } catch (e) {
+      last = e;
+      const retryable = e instanceof AiError && (e.kind === "empty" || e.kind === "upstream" || e.kind === "timeout" || (e.kind === "http" && (e.status ?? 0) >= 500));
+      if (!retryable) break;
+    }
+  }
+  throw last;
 }

@@ -1,5 +1,5 @@
 import type { NextRequest } from "next/server";
-import { generateSummary, parseSummaryInput, type AiProvider } from "@/lib/ai";
+import { AiError, generateSummary, parseSummaryInput, type AiProvider } from "@/lib/ai";
 import { badRequest, hasEnv, respond } from "@/lib/api";
 import { allow } from "@/lib/rateLimit";
 
@@ -46,8 +46,15 @@ export async function POST(request: NextRequest) {
     });
     return respond({ status: "ok", source, data: { text: summary }, basis: "입력으로 전달된 조회 결과만 사용한 AI 요약 (오류 가능)" });
   } catch (e) {
-    // 키·내부 정보가 노출되지 않도록 일반화된 메시지만 반환
-    const reason = e instanceof Error && /HTTP \d+/.test(e.message) ? e.message : "AI 응답을 가져오지 못했습니다.";
+    // AiError 메시지에는 키·주소가 들어가지 않는다. 그 밖의 오류는 일반 문구로만 알린다
+    let reason = "AI 응답을 가져오지 못했습니다.";
+    if (e instanceof AiError) {
+      if (e.kind === "http" && e.status === 429) reason = "무료 AI 사용 한도(분당 20회·하루 50회)를 넘었을 수 있습니다. 잠시 후 다시 시도해 주세요.";
+      else if (e.kind === "http" && (e.status === 401 || e.status === 403)) reason = `AI 키 인증 오류 (HTTP ${e.status}). ${KEY_ENV[provider]}를 확인해 주세요.`;
+      else if (e.kind === "http" && e.status === 402) reason = "AI 계정 잔액이 부족합니다 (HTTP 402). 무료 모델(openrouter/free)인지 확인해 주세요.";
+      else reason = `${e.message} 무료 모델은 매번 다른 모델이 답하니 다시 눌러 보세요.`;
+      console.error(`[summary] ${provider} 실패: ${e.kind}${e.status ? " " + e.status : ""} ${e.message}`);
+    }
     return respond({ status: "error", source, message: reason }, { status: 502 });
   }
 }

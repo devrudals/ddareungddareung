@@ -206,3 +206,22 @@ test("buildUserText: 거리·시간을 단위가 붙은 표기로 넘긴다", ()
   assert.match(t, /"예상소요":"51분"/);
   assert.match(t, /"경로주변범위":"100m"/);
 });
+
+test("generateSummary: OpenRouter 빈 응답·본문 오류는 한 번 다시 시도, 429는 바로 실패", async () => {
+  const input = parseSummaryInput(ok)!;
+  let n = 0;
+  const flaky = (async () => {
+    n++;
+    return n === 1 ? new Response(JSON.stringify({ choices: [{ message: { content: null } }] }), { status: 200 }) : new Response(JSON.stringify({ choices: [{ message: { content: "요약" } }] }), { status: 200 });
+  }) as unknown as typeof fetch;
+  assert.equal(await generateSummary({ provider: "openrouter", apiKey: "K", model: "openrouter/free", input, fetchImpl: flaky }), "요약");
+  assert.equal(n, 2);
+  let m = 0;
+  const upstream = (async () => { m++; return new Response(JSON.stringify({ error: { message: "Provider returned error" } }), { status: 200 }); }) as unknown as typeof fetch;
+  await assert.rejects(generateSummary({ provider: "openrouter", apiKey: "K", model: "openrouter/free", input, fetchImpl: upstream }), /AI 모델 쪽 오류/);
+  assert.equal(m, 2);
+  let q = 0;
+  const limited = (async () => { q++; return new Response("{}", { status: 429 }); }) as unknown as typeof fetch;
+  await assert.rejects(generateSummary({ provider: "openrouter", apiKey: "K", model: "openrouter/free", input, fetchImpl: limited }), /HTTP 429/);
+  assert.equal(q, 1);
+});
